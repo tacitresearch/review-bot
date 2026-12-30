@@ -1,0 +1,139 @@
+name: Audit a pull request
+description: Plans the next round of the review and has Codex read what is in its scope
+
+# The caller has checked out the merge commit of the pull request with its history, and this
+# repository at .review-bot. Nothing a person adds to a pull request starts a review or grants
+# another round: only a push does. There is no size limit.
+inputs:
+  openai-api-key:
+    description: The key for the reviewer. Without one there is no review.
+    default: ""
+  model:
+    description: The model that reviews
+    default: gpt-6.3-astra
+  effort:
+    description: How long it thinks
+    default: xhigh
+  max-rounds:
+    description: The rounds of a pull request, which are the diff, the commits after it, and a last one that only checks open blocking findings again
+    default: "3"
+outputs:
+  review:
+    description: The review and its plan, for the publish action. Empty if there was none.
+    value: ${{ steps.result.outputs.review }}
+
+runs:
+  using: composite
+  steps:
+    # A pull request that changes only documents gets no review, and the summary says so.
+    - name: Gate Secret & Docs-Only Diffs
+      id: gate
+      shell: bash
+      env:
+        HAS_API_KEY: ${{ inputs.openai-api-key != '' && 'true' || 'false' }}
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      run: |
+        skip() {
+          echo "should_run=false" >> "${GITHUB_OUTPUT}"
+          echo "Not reviewed: $1" >> "${GITHUB_STEP_SUMMARY}"
+          exit 0
+        }
+        if [ "${HAS_API_KEY}" != "true" ]; then
+          skip "no \`OPENAI_API_KEY\`. Add it under **Settings → Secrets and variables → Actions**."
+        fi
+        CHANGED="$(git diff --name-only "${BASE_SHA}...${HEAD_SHA}" || true)"
+        NON_DOCS="$(echo "${CHANGED}" | grep -Ev '^(docs/|skills/|[A-Z]+\.md$|llms\.txt$)' || true)"
+        if [ -z "${NON_DOCS}" ]; then
+          skip "this pull request changes only documents."
+        fi
+        echo "should_run=true" >> "${GITHUB_OUTPUT}"
+
+    - name: Plan Review Round (Stored State, Round Budget, Scope & Finding Budget)
+      id: plan
+      if: steps.gate.outputs.should_run == 'true'
+      uses: actions/github-script@v7
+      env:
+        POLICY: ${{ github.action_path }}/../policy
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        REVIEW_MAX_ROUNDS: ${{ inputs.max-rounds }}
+      with:
+        github-token: ${{ github.token }}
+        script: |
+          await require(`${process.env.POLICY}/review-plan.js`)({ github, context, core, exec });
+
+    - name: Set up Go & Pre-Warm Module Cache Before Sandbox Drop-Sudo
+      if: steps.plan.outputs.should_run == 'true'
+      uses: actions/setup-go@v5
+      with:
+        go-version: "1.26.x"
+        cache: true
+        cache-dependency-path: "**/go.sum"
+
+    - name: Download Go Modules Offline Cache
+      if: steps.plan.outputs.should_run == 'true'
+      shell: bash
+      run: |
+        go mod download
+        go -C tests mod download
+
+    # The reviewer confirms a suspected defect with a targeted `go vet` or `go test -run`.
+    # Compiling the packages and their tests here, before the sandbox, makes such a check take
+    # seconds. A change that does not build is still reviewed, so nothing here can fail the job.
+    - name: Warm Go Build Cache for the Reviewer's Targeted Checks
+      if: steps.plan.outputs.should_run == 'true'
+      continue-on-error: true
+      shell: bash
+      run: |
+        go build ./... || true
+        go vet ./cmd/... ./internal/... >/dev/null 2>&1 || true
+        go -C pkg/dst vet ./... >/dev/null 2>&1 || true
+        go test -count=1 -run '^$' ./internal/... >/dev/null 2>&1 || true
+        go -C tests test -count=1 -run '^$' ./e2e/... >/dev/null 2>&1 || true
+
+    - name: Run OpenAI Codex Sandboxed Audit
+      id: codex
+      if: steps.plan.outputs.should_run == 'true'
+      uses: openai/codex-action@v1
+      with:
+        openai-api-key: ${{ inputs.openai-api-key }}
+        permission-profile: ":workspace"
+        safety-strategy: drop-sudo
+        model: ${{ inputs.model }}
+        effort: ${{ inputs.effort }}
+        output-schema-file: .review-bot/policy/review-schema.json
+        prompt: |
+          Audit PR #${{ github.event.pull_request.number }} in ${{ github.repository }}.
+
+          1. Read `.review-bot/policy/review-contract.md`, `AGENTS.md` and `.codex-review/context.json` first and obey every rule strictly.
+             The context file gives the review mode (round ${{ steps.plan.outputs.round }} of ${{ inputs.max-rounds }}, `${{ steps.plan.outputs.mode }}`), the files and commits in scope (`files`),
+             how many findings you may return (`max_findings`) and the previous round's findings (`prior_findings`).
+          2. Inspect the changes in scope for that mode. Start from `files`; do not spend time working out the scope again.
+             - `full` and `full_with_history`: `git log --oneline ${{ github.event.pull_request.base.sha }}...${{ github.event.pull_request.head.sha }}` and
+               `git diff ${{ github.event.pull_request.base.sha }}...${{ github.event.pull_request.head.sha }}`
+             - `delta`: `git diff <last_reviewed_sha>...${{ github.event.pull_request.head.sha }}` using `last_reviewed_sha` from the context file,
+               then re-check each previous blocking finding. Do not re-audit code the previous round already covered.
+             - `verify`: re-check each finding in `prior_findings` against the head commit and report the ones still present, each with its `prior_id`.
+               Report nothing else. This is the last round.
+          3. Inspect surrounding callers/callees in the repository and run quick targeted `go vet` or single-test `go test -run ...` commands to verify suspected defects.
+             The packages and their tests are already compiled, so such a check takes seconds (do not run full multi-minute suites).
+          4. Return ONLY JSON matching `--output-schema`, with at most `max_findings` findings and one finding per root cause. Report zero style/preference items;
+             if no concrete bug exists, return `"verdict": "clean"` and `"findings": []`.
+
+          PR Title: ${{ github.event.pull_request.title }}
+
+    - name: Hand the Review and Its Plan to the Publisher
+      id: result
+      if: steps.codex.outputs.final-message != ''
+      uses: actions/github-script@v7
+      env:
+        PLAN: ${{ toJSON(steps.plan.outputs) }}
+        REVIEW: ${{ steps.codex.outputs.final-message }}
+        MODEL: ${{ inputs.model }}
+        EFFORT: ${{ inputs.effort }}
+        MAX_ROUNDS: ${{ inputs.max-rounds }}
+      with:
+        script: |
+          const { REVIEW: review, MODEL: model, EFFORT: effort, MAX_ROUNDS: max_rounds } = process.env;
+          core.setOutput('review', JSON.stringify({ ...JSON.parse(process.env.PLAN), model, effort, max_rounds, review }));

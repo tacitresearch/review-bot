@@ -1,0 +1,31 @@
+name: Publish the review of a pull request
+description: Applies the blocking policy, updates the sticky comment and posts the blocking findings on their lines
+
+# It fails while blocking findings remain, so a check shows the verdict. The review is published
+# only if the sticky comment still stands where the plan of the audit found it, so running an
+# earlier job again changes nothing.
+inputs:
+  review:
+    description: The output of the audit action
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Apply Blocking Policy, Post Sticky Verdict & Inline Blocking Findings
+      uses: actions/github-script@v7
+      env:
+        POLICY: ${{ github.action_path }}/../policy
+        HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        CODEX_REVIEW_JSON: ${{ fromJSON(inputs.review).review }}
+        CODEX_MODEL: ${{ fromJSON(inputs.review).model }}
+        CODEX_EFFORT: ${{ fromJSON(inputs.review).effort }}
+        REVIEW_MAX_ROUNDS: ${{ fromJSON(inputs.review).max_rounds }}
+        REVIEW_ROUND: ${{ fromJSON(inputs.review).round }}
+        REVIEW_LAST_SHA: ${{ fromJSON(inputs.review).last_sha }}
+        REVIEW_MODE: ${{ fromJSON(inputs.review).mode }}
+        REVIEW_MAX_FINDINGS: ${{ fromJSON(inputs.review).max_findings }}
+      with:
+        github-token: ${{ github.token }}
+        script: |
+          await require(`${process.env.POLICY}/review-publish.js`)({ github, context, core });

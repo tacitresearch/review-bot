@@ -43,7 +43,7 @@ runs:
           skip "no \`OPENAI_API_KEY\`. Add it under **Settings → Secrets and variables → Actions**."
         fi
         CHANGED="$(git diff --name-only "${BASE_SHA}...${HEAD_SHA}" || true)"
-        NON_DOCS="$(echo "${CHANGED}" | grep -Ev '^(docs/|skills/|[A-Z]+\.md$|llms\.txt$)' || true)"
+        NON_DOCS="$(echo "${CHANGED}" | grep -Ev '^(docs/|skills/|README\.md$|ARCHITECTURE\.md$|AGENTS\.md$|llms\.txt$)' || true)"
         if [ -z "${NON_DOCS}" ]; then
           skip "this pull request changes only documents."
         fi
